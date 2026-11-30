@@ -8,7 +8,7 @@
 #   -l, --local-dir    <path>    本地備份資料夾（建議用絕對路徑）    (必填)
 #   -r, --remote       <remote>  備份同步目的地（主要儲存路徑）        (必填, 例: r2:bucket/ftbbackup)
 #   -b, --backup-dir   <remote>  刪除檔案的保留區（不可與 --remote 相同）(必填, 例: r2:bucket/ftbbackup-deleted)
-#   -m, --max-size     <GB>      遠端容量上限 GB                     (預設: 8)
+#   -m, --max-size     <GB>      整個帳號（所有 bucket）容量上限 GB   (預設: 8)
 #   -i, --interval     <秒>      每次 sync 間隔秒數                  (預設: 1800)
 #   -M, --max-missing  <數量>    遠端比本地多幾個檔案才觸發 abort     (預設: 3)
 #   -d, --dry-run                模擬執行，不實際操作
@@ -147,29 +147,32 @@ format_bytes() {
 
 check_remote_size() {
   local max_bytes used_bytes used_fmt max_fmt
-  local remote_bucket="${REMOTE%%/*}"
-  local backup_bucket="${BACKUP_DIR%%/*}"
+  # 取 rclone remote 名稱的根目錄（例: r2:bucket/ftbbackup → r2:），
+  # 統計該 remote 底下「所有 bucket」的總用量，也就是整個帳號
+  local remote_root="${REMOTE%%:*}:"
+  local backup_root="${BACKUP_DIR%%:*}:"
   max_bytes=$(echo "$MAX_SIZE_GB * 1073741824" | bc | cut -d. -f1)
 
-  log_info "檢查遠端容量..."
-  if [[ "$remote_bucket" == "$backup_bucket" ]]; then
-    used_bytes=$(remote_size_bytes "$remote_bucket") || { log_error "無法查詢遠端容量（rclone 失敗），跳過本次 sync"; return 1; }
-  else
-    local main_bytes backup_bytes
-    main_bytes=$(remote_size_bytes "$REMOTE")       || { log_error "無法查詢遠端容量（rclone 失敗），跳過本次 sync";     return 1; }
-    backup_bytes=$(remote_size_bytes "$BACKUP_DIR") || { log_error "無法查詢備份目錄容量（rclone 失敗），跳過本次 sync"; return 1; }
-    used_bytes=$(( main_bytes + backup_bytes ))
+  log_info "檢查遠端容量（整個帳號: ${remote_root}）..."
+  used_bytes=$(remote_size_bytes "$remote_root") || { log_error "無法查詢 ${remote_root} 容量（rclone 失敗），跳過本次 sync"; return 1; }
+
+  # 若 backup-dir 用的是另一個 rclone remote（可能是另一個帳號），一併加總
+  if [[ "$backup_root" != "$remote_root" ]]; then
+    local backup_bytes
+    log_info "backup-dir 位於不同 remote，一併統計 ${backup_root}..."
+    backup_bytes=$(remote_size_bytes "$backup_root") || { log_error "無法查詢 ${backup_root} 容量（rclone 失敗），跳過本次 sync"; return 1; }
+    used_bytes=$(( used_bytes + backup_bytes ))
   fi
   used_fmt=$(format_bytes "$used_bytes")
   max_fmt=$(format_bytes "$max_bytes")
 
   if (( used_bytes >= max_bytes )); then
-    log_warn "遠端已用 ${used_fmt} / 上限 ${max_fmt} — 超限，跳過本次 sync"
-    log_warn "請手動清理 $REMOTE 或 $BACKUP_DIR，或調高 --max-size"
+    log_warn "帳號總用量 ${used_fmt} / 上限 ${max_fmt} — 超限，跳過本次 sync"
+    log_warn "請手動清理帳號內的 bucket（含 $REMOTE、$BACKUP_DIR），或調高 --max-size"
     return 1
   fi
 
-  log_ok "遠端容量 ${used_fmt} / ${max_fmt} — 正常"
+  log_ok "帳號總用量 ${used_fmt} / ${max_fmt} — 正常"
 }
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -244,7 +247,7 @@ log_info "ftb_cloud_sync 啟動"
 log_info "本地資料夾  : $LOCAL_DIR"
 log_info "遠端路徑    : $REMOTE"
 log_info "備份目錄    : $BACKUP_DIR"
-log_info "容量上限    : ${MAX_SIZE_GB} GB"
+log_info "容量上限    : ${MAX_SIZE_GB} GB（整個帳號）"
 log_info "同步間隔    : ${INTERVAL_SEC} 秒"
 log_info "最大允許差異: ${MAX_MISSING} 個檔案"
 $DRY_RUN && log_warn "dry-run 模式開啟，不會實際執行 rclone"
